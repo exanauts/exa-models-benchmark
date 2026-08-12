@@ -299,6 +299,7 @@ compare-ad:                         ## fair single-core CPU comparison, swept ov
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework jax --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED jax cpu $$n"; \
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework torch --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED torch cpu $$n"; \
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework casadi --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED casadi-mx cpu $$n"; \
+	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework casadi --mode map --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED casadi-map cpu $$n"; \
 	done
 # AC-OPF comparison cases; export_opf.jl runs first per case to write the
 # network and the reference values every framework is checked against

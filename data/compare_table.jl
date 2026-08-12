@@ -18,7 +18,7 @@ const ORDER = ["examodels/cpu" => "ExaModels", "examodels/cpu-mt" => "ExaModels 
 const REFERENCE = "examodels/cpu"          # the 1x column, as in the GPU summaries
 
 # Measured but deliberately not reported.
-const EXCLUDE = ["casadi-map/cpu", "examodels/cpu-mt"]
+const EXCLUDE = ["examodels/cpu-mt"]
 
 # Sizes shown, not sizes measured; the full ladder stays in the CSVs.
 const SHOW_SIZES = [20, 2000, 200000]

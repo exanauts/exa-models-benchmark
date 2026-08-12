@@ -35,6 +35,9 @@ p.add_argument("--problem", default="lv", choices=["lv", "opf"],
                     "opf: PGLIB AC-OPF polar (irregular sparsity)")
 p.add_argument("--opf-json", default=None,
                help="payload written by compare/export_opf.jl (required for --problem opf)")
+p.add_argument("--mode", default="mx", choices=["mx", "map"],
+               help="casadi expression mode (mx: vectorised MX over slices; map: SX "
+                    "element template applied with Function.map)")
 p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
 p.add_argument("--n", type=int, default=200_000)
 p.add_argument("--seconds", type=float, default=2.0)
@@ -1104,6 +1107,107 @@ def _casadi_opf(ca, JIT):
     return out, cpu_ratio(out["hess"][2])
 
 
+def _casadi_map(ca, JIT):
+    """Luksan-Vlcek 5.1 as an SX element template per algebraic pattern, applied with
+    Function.map -- the CasADi idiom closest to what ExaModels does over an index set.
+
+    The template is differentiated BEFORE it is mapped, so jac and hess come out as
+    the nonzero values NLPModels.jac_coord!/hess_coord! ask for. Mapping first and
+    differentiating the assembled vector instead leaves a sparse matrix whose CCS
+    tables dominate the generated C, which is what made this mode not pay off before.
+    """
+    xn = x_init(); lamn = np.ones(M)
+    prep_reset()
+    _p = time.perf_counter()
+    x = ca.MX.sym("x", N)
+    lam = ca.MX.sym("lam", M)
+
+    # SX, not MX: an MX template under map pays the call machinery per element, 6x on
+    # jac and 14x on hess at N=200000. Function.expand() gets it back.
+    S = ca.SX.sym
+    si, sj, sk = S("si"), S("sj"), S("sk")
+    aa, bb = S("aa"), S("bb")
+    v3, v2 = ca.vertcat(si, sj, sk), ca.vertcat(aa, bb)
+    gk = ca.Function("gk", [si, sj, sk],
+                     [3 * sj ** 3 + 2 * sk - 5 + ca.sin(sj - sk) * ca.sin(sj + sk)
+                      + 4 * sj - si * ca.exp(si - sj) - 3])
+    fk = ca.Function("fk", [aa, bb], [100 * (aa ** 2 - bb) ** 2 + (aa - 1) ** 2])
+
+    _t0 = time.perf_counter()
+    dfk = ca.Function("dfk", [aa, bb], [ca.jacobian(fk(aa, bb), v2).T])
+    dgk = ca.Function("dgk", [si, sj, sk], [ca.jacobian(gk(si, sj, sk), v3).T])
+    Tg = ca.tril(ca.hessian(gk(si, sj, sk), v3)[0])
+    Tf = ca.tril(ca.hessian(fk(aa, bb), v2)[0])
+    # Dense column of the structural nonzeros; vec(Tg) keeps the 3x3 sparsity, and a
+    # sparse output under map puts a CCS table back in the C -- 19.9 MB at N=200000.
+    hgk = ca.Function("hgk", [si, sj, sk], [ca.vertcat(*Tg.nonzeros())])
+    hfk = ca.Function("hfk", [aa, bb], [ca.vertcat(*Tf.nonzeros())])
+    _t_build = time.perf_counter() - _t0
+    gtrip = list(zip(*Tg.sparsity().get_triplet()))
+    ftrip = list(zip(*Tf.sparsity().get_triplet()))
+    ng, nf = len(gtrip), len(ftrip)
+
+    a1, b1 = x[:-1].T, x[1:].T
+    a2, b2, c2 = x[:-2].T, x[1:-1].T, x[2:].T
+    # x[i] is in objective terms i-1 and i: shift the two partials and add, no gather
+    D = dfk.map(N - 1)(a1, b1)
+    expr = {"obj": ca.sum2(fk.map(N - 1)(a1, b1)),
+            "cons": gk.map(M)(a2, b2, c2).T,
+            "grad": ca.vertcat(D[0, :].T, 0) + ca.vertcat(0, D[1, :].T),
+            "jac": dgk.map(M)(a2, b2, c2),
+            "hess": ca.vertcat(ca.vec(hgk.map(M)(a2, b2, c2) * ca.repmat(lam.T, ng, 1)),
+                               ca.vec(hfk.map(N - 1)(a1, b1)))}
+    sym_in = {k: ([x, lam] if k == "hess" else [x]) for k in expr}
+    METRICS.update(nnz_jac=int(expr["jac"].nnz()), nnz_hess=int(expr["hess"].nnz()),
+                   unique_jac=3 * M, unique_hess=2 * N - 1,
+                   computed_jac=int(expr["jac"].nnz()),
+                   computed_hess=int(expr["hess"].nnz()), tbuild_s=round(_t_build, 3))
+
+    x0, l0 = ca.DM(xn), ca.DM(lamn)
+    prep_add(_p)          # data in framework form (DM): free
+    num_in = {k: ([x0, l0] if k == "hess" else [x0]) for k in expr}
+    raw_in = {k: ([np.ascontiguousarray(xn), np.ascontiguousarray(lamn)]
+                  if k == "hess" else [np.ascontiguousarray(xn)]) for k in expr}
+
+    flat = lambda v: np.array(v.nonzeros() if hasattr(v, "nonzeros") else v,
+                              dtype=float).ravel()
+    # jac comes out per element as (d/da, d/db, d/dc); the band wants the three
+    # derivatives grouped. hess carries one entry per pattern touching a position
+    # rather than one summed entry, so folding it onto the band is a scatter-add.
+    def conv_hess(v):
+        z = flat(v); out = np.zeros(2 * N - 1)
+        idx = lambda r, c: r if r == c else N + c
+        for i, blk in enumerate(z[:ng * M].reshape(M, ng)):
+            for (r_, c_), val in zip(gtrip, blk):
+                out[idx(i + r_, i + c_)] += val
+        for i, blk in enumerate(z[ng * M:].reshape(N - 1, nf)):
+            for (r_, c_), val in zip(ftrip, blk):
+                out[idx(i + r_, i + c_)] += val
+        return out
+
+    CONV = {"jac": lambda v: flat(v).reshape(M, 3).T.ravel(), "hess": conv_hess}
+    want = {"obj": ref_obj(xn), "cons": ref_cons(xn), "grad": ref_grad(xn),
+            "jac": ref_jac(xn), "hess": ref_hess(xn, lamn)}
+
+    out = {}
+    for k in CALLBACKS:
+        base = ca.Function(f"c_{k}_map_interp", sym_in[k], [expr[k]])
+        cands = [("map/interp", lambda F=base, a=num_in[k]: F(*a)),
+                 ("map/buffer", _casadi_buffer_call(base, raw_in[k]))]
+        if _casadi_compilable(base, k):
+            F = ca.Function(f"c_{k}_map_jit", sym_in[k], [expr[k]], JIT)
+            cands += [("map/jit", lambda F=F, a=num_in[k]: F(*a)),
+                      ("map/jit+buffer", _casadi_buffer_call(F, raw_in[k]))]
+            try:
+                Fc = _codegen(ca, ca.Function(f"c_{k}_map_cg", sym_in[k], [expr[k]]), k)
+                cands += [("map/codegen", lambda F=Fc, a=num_in[k]: F(*a)),
+                          ("map/codegen+buffer", _casadi_buffer_call(Fc, raw_in[k]))]
+            except Exception as e:
+                print(f"  ({k}: codegen unavailable: {str(e)[:70]})")
+        out[k] = select(k, cands, want[k], CONV.get(k, flat))
+    return out, cpu_ratio(out["hess"][2])
+
+
 def run_casadi():
     if args.device != "cpu":
         raise SystemExit("casadi: cpu only")
@@ -1117,6 +1221,8 @@ def run_casadi():
             "jit_options": {"flags": ["-O3"]}, "jit_cleanup": True}
     if args.problem == "opf":
         return _casadi_opf(ca, JIT_)
+    if args.mode == "map":
+        return _casadi_map(ca, JIT_)
 
     xn = x_init(); lamn = np.ones(M)
     JIT = {"jit": True, "compiler": "shell",
@@ -1218,7 +1324,7 @@ if args.report_ready:
 
 host = socket.gethostname()
 os.makedirs(args.out_dir, exist_ok=True)
-fwtag = args.framework + ("-mx" if args.framework == "casadi" else "")
+fwtag = args.framework + (f"-{args.mode}" if args.framework == "casadi" else "")
 out = os.path.join(args.out_dir,
                    f"compare_opf_{CASE_LABEL}_{host}_{fwtag}_{args.device}.csv"
                    if args.problem == "opf" else
