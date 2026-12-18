@@ -38,6 +38,9 @@ p.add_argument("--opf-json", default=None,
 p.add_argument("--mode", default="mx", choices=["mx", "map"],
                help="casadi expression mode (mx: vectorised MX over slices; map: SX "
                     "element template applied with Function.map)")
+p.add_argument("--kind", default="all", choices=["all", "interp", "compiled"],
+               help="casadi evaluation: interp (interpreter, plain or buffer), compiled "
+                    "(jit or codegen, plain or buffer), or all (fastest of either)")
 p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
 p.add_argument("--n", type=int, default=200_000)
 p.add_argument("--seconds", type=float, default=2.0)
@@ -941,8 +944,50 @@ def _codegen(ca, F, tag):
 
 # compile gate: beyond these limits the interpreter wins and gcc can take
 # minutes to hours
-CASADI_COMPILE_MAX_INSTR = int(os.environ.get("COMPARE_CASADI_MAX_INSTR", "5000"))
-CASADI_COMPILE_MAX_C_MB = float(os.environ.get("COMPARE_CASADI_MAX_C_MB", "2.0"))
+# With --kind compiled the gate is off by default: the row exists to report the
+# compiled form, and at every size measured (up to case78484) gcc finished.
+_GATE_OFF = args.kind == "compiled"
+CASADI_COMPILE_MAX_INSTR = int(os.environ.get("COMPARE_CASADI_MAX_INSTR",
+                                              "1000000000" if _GATE_OFF else "5000"))
+CASADI_COMPILE_MAX_C_MB = float(os.environ.get("COMPARE_CASADI_MAX_C_MB",
+                                               "1e9" if _GATE_OFF else "2.0"))
+_INTERP_VARIANTS = ("interp", "buffer")
+
+
+def _is_compiled(vname):
+    return vname.split("/", 1)[1] not in _INTERP_VARIANTS
+
+
+def _kind(cands):
+    """Keep the candidates --kind asks for."""
+    if args.kind == "interp":
+        return [c for c in cands if not _is_compiled(c[0])]
+    if args.kind == "compiled":
+        return [c for c in cands if _is_compiled(c[0])]
+    return cands
+
+
+def _want_compiled():
+    return args.kind != "interp"
+
+
+def _select_sparse(k, cands, chk, rows, cols, conv):
+    """jac/hess: check every candidate entry for entry against ExaModelsPower
+    (duplicates summed), then time it; keep the fastest."""
+    best = None
+    for vname, fn in cands:
+        try:
+            chk(np.asarray(rows), np.asarray(cols), conv(fn()))
+            t = bench(fn)
+        except Exception as e:
+            print(f"  {k:5s} {vname:12s} unavailable: {str(e)[:80]}")
+            continue
+        print(f"  {k:5s} {vname:12s} {t * 1e3:9.4f} ms")
+        if best is None or t < best[0]:
+            best = (t, vname, fn)
+    if best is None:
+        raise SystemExit(f"{k}: no working implementation")
+    return best
 
 
 def _casadi_c_megabytes(F):
@@ -1083,10 +1128,17 @@ def _casadi_opf(ca, JIT):
         base = ca.Function(f"o_{k}_interp", sym_in[k], [expr[k]])
         cands = [("mx/interp", lambda F=base, a=num_in[k]: F(*a))]
         cands.append(("mx/buffer", _casadi_buffer_call(base, raw_in[k])))
-        if _casadi_compilable(base, k):
+        if _want_compiled() and _casadi_compilable(base, k):
             F = ca.Function(f"o_{k}_jit", sym_in[k], [expr[k]], JIT)
             cands.append(("mx/jit", lambda F=F, a=num_in[k]: F(*a)))
             cands.append(("mx/jit+buffer", _casadi_buffer_call(F, raw_in[k])))
+            try:
+                Fc = _codegen(ca, ca.Function(f"o_{k}_mx_cg", sym_in[k], [expr[k]]), k)
+                cands += [("mx/codegen", lambda F=Fc, a=num_in[k]: F(*a)),
+                          ("mx/codegen+buffer", _casadi_buffer_call(Fc, raw_in[k]))]
+            except Exception as e:
+                print(f"  ({k}: codegen unavailable: {str(e)[:70]})")
+        cands = _kind(cands)
         if k == "obj":
             want = o.ref["obj"]
         elif k == "cons":
@@ -1100,9 +1152,7 @@ def _casadi_opf(ca, JIT):
         else:
             chk = o.check_jac if k == "jac" else o.check_hess
             rows, cols = (jrow, jcol) if k == "jac" else (hrow, hcol)
-            chk(np.array(rows), np.array(cols), conv(cands[0][1]()))
-            out[k] = min(((bench(fn), nm, fn) for nm, fn in cands), key=lambda t: t[0])
-            print(f"  {k:5s} {out[k][1]:12s} {out[k][0] * 1e3:9.4f} ms")
+            out[k] = _select_sparse(k, cands, chk, rows, cols, conv)
     print("  jac and hess agree with ExaModelsPower")
     return out, cpu_ratio(out["hess"][2])
 
@@ -1194,7 +1244,7 @@ def _casadi_map(ca, JIT):
         base = ca.Function(f"c_{k}_map_interp", sym_in[k], [expr[k]])
         cands = [("map/interp", lambda F=base, a=num_in[k]: F(*a)),
                  ("map/buffer", _casadi_buffer_call(base, raw_in[k]))]
-        if _casadi_compilable(base, k):
+        if _want_compiled() and _casadi_compilable(base, k):
             F = ca.Function(f"c_{k}_map_jit", sym_in[k], [expr[k]], JIT)
             cands += [("map/jit", lambda F=F, a=num_in[k]: F(*a)),
                       ("map/jit+buffer", _casadi_buffer_call(F, raw_in[k]))]
@@ -1204,7 +1254,188 @@ def _casadi_map(ca, JIT):
                           ("map/codegen+buffer", _casadi_buffer_call(Fc, raw_in[k]))]
             except Exception as e:
                 print(f"  ({k}: codegen unavailable: {str(e)[:70]})")
-        out[k] = select(k, cands, want[k], CONV.get(k, flat))
+        out[k] = select(k, _kind(cands), want[k], CONV.get(k, flat))
+    return out, cpu_ratio(out["hess"][2])
+
+
+def _casadi_opf_map(ca, JIT):
+    """AC-OPF polar with one SX kernel per term type, applied with Function.map
+    over the branches and generators, as _casadi_map does for Luksan-Vlcek.
+
+    Each kernel takes its variables through index gathers (vm[f_bus], p[f_idx])
+    and is differentiated before it is mapped, so jac and hess come out as the
+    per-term values in OPF.jac_structure / OPF.hess_structure order. The two
+    power balances sum a variable number of arc and generator terms per bus;
+    they stay incidence products, and their derivatives are the incidence
+    values (1, -1) and the vm diagonal.
+    """
+    import sys, os as _os
+    sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    from opf_common import OPF
+
+    prep_reset()
+    _p = time.perf_counter()
+    o = OPF(args.opf_json)
+    prep_add(_p)
+    nb, nbr, ng, na = o.nbus, o.nbranch, o.ngen, o.narc
+    nref = len(o.ref_buses)
+    D = lambda v: ca.DM(np.asarray(v, dtype=float))
+    row = lambda v: ca.DM(np.asarray(v, dtype=float)).T        # 1 x n map argument
+    I = lambda v: [int(i) for i in v]
+
+    # ---- kernels -------------------------------------------------------
+    _t0 = time.perf_counter()
+    S = ca.SX.sym
+    pf, qf, pt, qt = S("pf"), S("qf"), S("pt"), S("qt")
+    vmf, vmt, vaf, vat = S("vmf"), S("vmt"), S("vaf"), S("vat")
+    c = [S(f"c{k}") for k in range(1, 9)]
+    ra2 = S("ra2")
+    d = vaf - vat
+    pr, cs, sn = vmf * vmt, ca.cos(d), ca.sin(d)
+    g_toa = pf - c[4] * vmf ** 2 - c[2] * pr * cs - c[3] * pr * sn
+    g_tor = qf + c[5] * vmf ** 2 + c[3] * pr * cs - c[2] * pr * sn
+    g_fra = pt - c[6] * vmt ** 2 - c[0] * pr * cs + c[1] * pr * sn
+    g_frr = qt + c[7] * vmt ** 2 + c[1] * pr * cs + c[0] * pr * sn
+    g_ang = vaf - vat
+    g_fth = pf ** 2 + qf ** 2 - ra2
+    g_tth = pt ** 2 + qt ** 2 - ra2
+    br_in = [pf, qf, pt, qt, vmf, vmt, vaf, vat] + c + [ra2]
+    gbr = ca.Function("gbr", br_in, [ca.vertcat(g_toa, g_tor, g_fra, g_frr, g_ang, g_fth, g_tth)])
+
+    # jac entries in jac_structure order: four flow rows over (own flow var,
+    # vmf, vmt, vaf, vat), the angle row over (vaf, vat), then the two
+    # thermal rows over (p, q).
+    v4 = [vmf, vmt, vaf, vat]
+    jent = []
+    for gk, own in ((g_toa, pf), (g_tor, qf), (g_fra, pt), (g_frr, qt)):
+        jent += [ca.jacobian(gk, v) for v in [own] + v4]
+    jent += [ca.jacobian(g_ang, vaf), ca.jacobian(g_ang, vat)]
+    jent += [ca.jacobian(g_fth, pf), ca.jacobian(g_fth, qf),
+             ca.jacobian(g_tth, pt), ca.jacobian(g_tth, qt)]
+    jbr = ca.Function("jbr", br_in, [ca.vertcat(*jent)])            # 26 per branch
+
+    # hess entries in hess_structure order: lam_k * d2 g_k over the lower
+    # triangle of (vmf, vmt, vaf, vat) for the four flow rows, then the two
+    # thermal rows' diagonals in (p, p), (q, q).
+    lf = [S(f"l{k}") for k in range(4)]
+    lth = [S("lfth"), S("ltth")]
+    hent = []
+    for gk, lk in zip((g_toa, g_tor, g_fra, g_frr), lf):
+        Hk = ca.hessian(gk, ca.vertcat(*v4))[0]
+        hent += [lk * Hk[a, b] for a in range(4) for b in range(a + 1)]
+    hent += [2 * lth[0], 2 * lth[0], 2 * lth[1], 2 * lth[1]]
+    hbr = ca.Function("hbr", br_in + lf + lth, [ca.vertcat(*hent)])  # 44 per branch
+
+    pgs, a0, a1, a2 = S("pg"), S("a0"), S("a1"), S("a2")
+    fo = a0 * pgs ** 2 + a1 * pgs + a2
+    fgen = ca.Function("fgen", [pgs, a0, a1, a2], [fo])
+    dgen = ca.Function("dgen", [pgs, a0, a1, a2], [ca.jacobian(fo, pgs)])
+    _t_build = time.perf_counter() - _t0
+
+    # ---- model ---------------------------------------------------------
+    x = ca.MX.sym("x", o.nvar)
+    lam = ca.MX.sym("lam", o.ncon)
+    va, vm = x[o.o_va:o.o_va + nb], x[o.o_vm:o.o_vm + nb]
+    pg, qg = x[o.o_pg:o.o_pg + ng], x[o.o_qg:o.o_qg + ng]
+    p, q = x[o.o_p:o.o_p + na], x[o.o_q:o.o_q + na]
+    fb, tb, fi, ti = I(o.br_f_bus), I(o.br_t_bus), I(o.br_f_idx), I(o.br_t_idx)
+    args_br = ([p[fi].T, q[fi].T, p[ti].T, q[ti].T,
+                vm[fb].T, vm[tb].T, va[fb].T, va[tb].T]
+               + [row(getattr(o, f"br_c{k}")) for k in range(1, 9)]
+               + [row(o.br_rate_a ** 2)])
+    gc = o.gen_c
+    args_gen = [pg.T, row(gc[:, 0]), row(gc[:, 1]), row(gc[:, 2])]
+
+    def sel(nrow, ncol, rows, cols):
+        return ca.DM(ca.Sparsity.triplet(nrow, ncol, I(rows), I(cols)), np.ones(len(rows)))
+    Aarc = sel(nb, na, o.arc_bus, o.arc_i)
+    Agen = sel(nb, ng, o.gen_bus, np.arange(ng))
+
+    G = gbr.map(nbr)(*args_br).T                                  # nbr x 7
+    pbal = D(o.bus_pd) + D(o.bus_gs) * vm * vm + ca.mtimes(Aarc, p) - ca.mtimes(Agen, pg)
+    qbal = D(o.bus_qd) - D(o.bus_bs) * vm * vm + ca.mtimes(Aarc, q) - ca.mtimes(Agen, qg)
+    cons = ca.vertcat(va[I(o.ref_buses)], ca.vec(G[:, 0:5]), pbal, qbal, ca.vec(G[:, 5:7]))
+
+    obj = ca.sum2(fgen.map(ng)(*args_gen))
+    grad = ca.vertcat(ca.MX.zeros(2 * nb), dgen.map(ng)(*args_gen).T,
+                      ca.MX.zeros(ng + 2 * na))
+
+    Jb = jbr.map(nbr)(*args_br).T                                 # nbr x 26
+    ones = lambda n: ca.DM.ones(n)
+    jac = ca.vertcat(ones(nref), ca.vec(Jb[:, 0:22]),
+                     2 * D(o.bus_gs) * vm, ones(na), -ones(ng),
+                     -2 * D(o.bus_bs) * vm, ones(na), -ones(ng),
+                     ca.vec(Jb[:, 22:26]))
+
+    L = lambda r0, n: lam[r0:r0 + n].T
+    Hb = hbr.map(nbr)(*(args_br + [L(o.r_toa, nbr), L(o.r_tor, nbr), L(o.r_fra, nbr),
+                                   L(o.r_frr, nbr), L(o.r_fth, nbr), L(o.r_tth, nbr)])).T
+    hess = ca.vertcat(D(2 * gc[:, 0]), ca.vec(Hb[:, 0:40]),
+                      2 * D(o.bus_gs) * lam[o.r_pbal:o.r_pbal + nb],
+                      -2 * D(o.bus_bs) * lam[o.r_qbal:o.r_qbal + nb],
+                      ca.vec(Hb[:, 40:44]))
+
+    # Structurally zero kernel entries (d2/dvm_t2 of a to-side flow row) are
+    # still entries of ExaModels' pattern; densify so they are emitted.
+    jac, hess = ca.densify(jac), ca.densify(hess)
+    jrow, jcol = o.jac_structure()
+    hrow, hcol = o.hess_structure()
+    assert jac.numel() == jrow.size, (jac.numel(), jrow.size)
+    assert hess.numel() == hrow.size, (hess.numel(), hrow.size)
+    expr = {"obj": obj, "cons": cons, "grad": grad, "jac": jac, "hess": hess}
+    METRICS.update(nnz_jac=int(jrow.size), nnz_hess=int(hrow.size),
+                   unique_jac=int(jrow.size), unique_hess=int(hrow.size),
+                   computed_jac=int(jrow.size), computed_hess=int(hrow.size),
+                   tbuild_s=round(_t_build, 3))
+
+    sym_in = {k: ([x, lam] if k == "hess" else [x]) for k in expr}
+    x0, l0 = ca.DM(o.x0), ca.DM(o.y)
+    num_in = {k: ([x0, l0] if k == "hess" else [x0]) for k in expr}
+    xr = np.ascontiguousarray(np.asarray(o.x0, dtype=float).ravel())
+    yr = np.ascontiguousarray(np.asarray(o.y, dtype=float).ravel())
+    raw_in = {k: ([xr, yr] if k == "hess" else [xr]) for k in expr}
+    flat = lambda v: np.array(v.nonzeros() if hasattr(v, "nonzeros") else v,
+                              dtype=float).ravel()
+
+    out = {}
+    for k in CALLBACKS:
+        base = ca.Function(f"o_{k}_map_interp", sym_in[k], [expr[k]])
+        cands = [("map/interp", lambda F=base, a=num_in[k]: F(*a)),
+                 ("map/buffer", _casadi_buffer_call(base, raw_in[k]))]
+        if _want_compiled() and _casadi_compilable(base, k):
+            F = ca.Function(f"o_{k}_map_jit", sym_in[k], [expr[k]], JIT)
+            cands += [("map/jit", lambda F=F, a=num_in[k]: F(*a)),
+                      ("map/jit+buffer", _casadi_buffer_call(F, raw_in[k]))]
+            try:
+                Fc = _codegen(ca, ca.Function(f"o_{k}_map_cg", sym_in[k], [expr[k]]), k)
+                cands += [("map/codegen", lambda F=Fc, a=num_in[k]: F(*a)),
+                          ("map/codegen+buffer", _casadi_buffer_call(Fc, raw_in[k]))]
+            except Exception as e:
+                print(f"  ({k}: codegen unavailable: {str(e)[:70]})")
+        cands = _kind(cands)
+        if k in ("obj", "cons", "grad"):
+            want = o.ref["obj"] if k == "obj" else np.array(o.ref[k])
+            out[k] = select(k, cands, want, flat)
+            continue
+        # jac/hess: every candidate is checked entry-for-entry against
+        # ExaModelsPower (duplicates summed) before it is timed
+        rows, cols = (jrow, jcol) if k == "jac" else (hrow, hcol)
+        chk = o.check_jac if k == "jac" else o.check_hess
+        best = None
+        for vname, fn in cands:
+            try:
+                chk(rows, cols, flat(fn()))
+                t = bench(fn)
+            except Exception as e:
+                print(f"  {k:5s} {vname:12s} unavailable: {str(e)[:80]}")
+                continue
+            print(f"  {k:5s} {vname:12s} {t * 1e3:9.4f} ms")
+            if best is None or t < best[0]:
+                best = (t, vname, fn)
+        if best is None:
+            raise SystemExit(f"{k}: no working implementation")
+        out[k] = best
+    print("  jac and hess agree with ExaModelsPower")
     return out, cpu_ratio(out["hess"][2])
 
 
@@ -1220,7 +1451,7 @@ def run_casadi():
     JIT_ = {"jit": True, "compiler": "shell",
             "jit_options": {"flags": ["-O3"]}, "jit_cleanup": True}
     if args.problem == "opf":
-        return _casadi_opf(ca, JIT_)
+        return (_casadi_opf_map if args.mode == "map" else _casadi_opf)(ca, JIT_)
     if args.mode == "map":
         return _casadi_map(ca, JIT_)
 
@@ -1292,7 +1523,7 @@ def run_casadi():
         base = ca.Function(f"c_{k}_mx_interp", sym_in[k], [expr[k]])
         cands = [(f"mx/interp", lambda F=base, a=num_in[k]: F(*a))]
         cands.append(("mx/buffer", _casadi_buffer_call(base, raw_in[k])))
-        if _casadi_compilable(base, k):
+        if _want_compiled() and _casadi_compilable(base, k):
             F = ca.Function(f"c_{k}_mx_jit", sym_in[k], [expr[k]], JIT)
             cands.append((f"mx/jit", lambda F=F, a=num_in[k]: F(*a)))
             cands.append(("mx/jit+buffer", _casadi_buffer_call(F, raw_in[k])))
@@ -1301,7 +1532,7 @@ def run_casadi():
                 cands.append((f"mx/codegen", lambda F=Fc, a=num_in[k]: Fc(*a)))
             except Exception as e:
                 print(f"  ({k}: codegen unavailable: {str(e)[:70]})")
-        out[k] = select(k, cands, want[k], conv)
+        out[k] = select(k, _kind(cands), want[k], conv)
     return out, cpu_ratio(out["hess"][2])
 
 
@@ -1324,7 +1555,8 @@ if args.report_ready:
 
 host = socket.gethostname()
 os.makedirs(args.out_dir, exist_ok=True)
-fwtag = args.framework + (f"-{args.mode}" if args.framework == "casadi" else "")
+fwtag = args.framework + (f"-{args.mode}" + ("" if args.kind == "all" else f"-{args.kind}")
+                          if args.framework == "casadi" else "")
 out = os.path.join(args.out_dir,
                    f"compare_opf_{CASE_LABEL}_{host}_{fwtag}_{args.device}.csv"
                    if args.problem == "opf" else

@@ -12,13 +12,18 @@ const CALLBACKS = [:tobj => "\\texttt{obj}", :tcons => "\\texttt{cons!}",
 # Display order and labels; anything measured but unlisted still appears, after.
 const ORDER = ["examodels/cpu" => "ExaModels", "examodels/cpu-mt" => "ExaModels (MT)",
                "jax/cpu" => "JAX", "torch/cpu" => "PyTorch",
-               "casadi-mx/cpu" => "CasADi (MX)", "casadi-map/cpu" => "CasADi (map)",
+               "casadi-mx-interp/cpu" => "CasADi (MX, interpreted)",
+               "casadi-mx-compiled/cpu" => "CasADi (MX, compiled)",
+               "casadi-map-interp/cpu" => "CasADi (map, interpreted)",
+               "casadi-map-compiled/cpu" => "CasADi (map, compiled)",
                "examodels/cuda" => "ExaModels (CUDA)", "jax/cuda" => "JAX (CUDA)",
                "torch/cuda" => "PyTorch (CUDA)"]
 const REFERENCE = "examodels/cpu"          # the 1x column, as in the GPU summaries
 
 # Measured but deliberately not reported.
-const EXCLUDE = ["examodels/cpu-mt"]
+# casadi-mx/casadi-map are the earlier best-of-either rows, superseded by the
+# four interpreted/compiled rows above.
+const EXCLUDE = ["examodels/cpu-mt", "casadi-mx/cpu", "casadi-map/cpu"]
 
 # Sizes shown, not sizes measured; the full ladder stays in the CSVs.
 const SHOW_SIZES = [20, 2000, 200000]

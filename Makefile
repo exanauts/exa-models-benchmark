@@ -298,8 +298,7 @@ compare-ad:                         ## fair single-core CPU comparison, swept ov
 	  (cd $(DATA) && $(JULIA) --project=$(BENCH) -t$(MT_THREADS) $(BENCH)/compare/compare_ad.jl examodels cpu-mt $$n $(SECONDS)) || echo "LEG-FAILED examodels-mt cpu $$n"; \
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework jax --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED jax cpu $$n"; \
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework torch --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED torch cpu $$n"; \
-	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework casadi --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED casadi-mx cpu $$n"; \
-	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework casadi --mode map --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED casadi-map cpu $$n"; \
+	  $(MAKE) --no-print-directory compare-ad-casadi COMPARE_N=$$n; \
 	done
 # AC-OPF comparison cases; export_opf.jl runs first per case to write the
 # network and the reference values every framework is checked against
@@ -313,6 +312,23 @@ pglib:                              ## fetch the pglib-opf cases if absent
 	@[ -d $(PGLIB_DIR) ] || git clone -q --depth 1 --branch v23.07 \
 	    https://github.com/power-grid-lib/pglib-opf.git $(PGLIB_DIR)
 	@ls $(PGLIB_DIR)/pglib_opf_case118_ieee.m >/dev/null
+
+# CasADi in four rows: MX and map formulations, each interpreted and compiled
+# (jit or codegen, -O3). The compiled rows run with no size gate.
+CASADI_LEGS := mx:interp mx:compiled map:interp map:compiled
+.PHONY: compare-ad-casadi compare-ad-opf-casadi
+compare-ad-casadi:                  ## the four CasADi CPU legs of compare-ad, over COMPARE_N
+	@for n in $$(echo "$(COMPARE_N)" | tr ',' ' '); do for leg in $(CASADI_LEGS); do \
+	  m=$${leg%%:*}; k=$${leg##*:}; \
+	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --framework casadi --mode $$m --kind $$k --device cpu --n $$n --seconds $(SECONDS)) || echo "LEG-FAILED casadi-$$m-$$k cpu $$n"; \
+	done; done
+compare-ad-opf-casadi: pglib        ## the four CasADi CPU legs of compare-ad-opf, over COMPARE_OPF_CASES
+	@for c in $(COMPARE_OPF_CASES); do \
+	  m0=$(PGLIB_DIR)/$$c.m; j=$(DATA)/results/opf_$$c.json; \
+	  [ -f $$j ] || (cd $(DATA) && $(JULIA) --project=$(BENCH) $(BENCH)/compare/export_opf.jl $$m0 results/opf_$$c.json); \
+	  for leg in $(CASADI_LEGS); do m=$${leg%%:*}; k=$${leg##*:}; \
+	    (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --problem opf --opf-json $$j --framework casadi --mode $$m --kind $$k --device cpu --seconds $(SECONDS)) || echo "LEG-FAILED casadi-$$m-$$k cpu $$c"; \
+	  done; done
 
 compare-ad-opf: pglib               ## AC-OPF polar comparison, CPU
 	@# Record the node, or these rows carry no platform label. compare-ad and
@@ -328,7 +344,7 @@ compare-ad-opf: pglib               ## AC-OPF polar comparison, CPU
 	  (cd $(DATA) && COMPARE_PROBLEM=opf COMPARE_OPF_CASE=$$m $(JULIA) --project=$(BENCH) -t$(MT_THREADS) $(BENCH)/compare/compare_ad.jl examodels cpu-mt 0 $(SECONDS)) || echo "LEG-FAILED examodels-mt cpu $$c"; \
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --problem opf --opf-json $$j --framework jax --device cpu --seconds $(SECONDS)) || echo "LEG-FAILED jax cpu $$c"; \
 	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --problem opf --opf-json $$j --framework torch --device cpu --seconds $(SECONDS)) || echo "LEG-FAILED torch cpu $$c"; \
-	  (cd $(DATA) && $(COMPARE_ENV) $(TASKSET) $(COMPARE_PY) $(BENCH)/compare/compare_ad.py --problem opf --opf-json $$j --framework casadi --device cpu --seconds $(SECONDS)) || echo "LEG-FAILED casadi-mx cpu $$c"; \
+	  $(MAKE) --no-print-directory compare-ad-opf-casadi COMPARE_OPF_CASES=$$c; \
 	done
 
 compare-ad-opf-gpu: pglib           ## AC-OPF polar comparison, CUDA
