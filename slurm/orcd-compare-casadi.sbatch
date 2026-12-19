@@ -1,22 +1,23 @@
 #!/bin/bash
 # The four CasADi CPU legs of Sec. 8.4 (MX and map, each interpreted and
-# compiled), on the C4 block where the published CPU legs ran (EPYC 9575F,
-# node4110/4111/4115). Submit from the benchmark checkout root.
+# compiled), on the C3 block where the published Sec. 8.4 CPU rows ran (EPYC
+# 9474F, node4405/4406/4409/4410; checked against the paper's compare_ad*.tex,
+# 2026-12-18). Submit from the benchmark checkout root.
 #
-# NOT exclusive: on 2026-12-18 all three C4 nodes carried ~2-day jobs, and
+# NOT exclusive: on 2026-12-18 the CPU blocks carried ~2-day jobs, and
 # Sungho chose to run now on one core with co-tenancy logged rather than wait.
 # Every leg is pinned to the first allocated CPU (TASKSET), as in compare-ad.
 # Results stay in data/results/; review them before `make save`.
-# 2 CPUs / 10G: the C4 nodes were memory-full; the largest leg peaked at 5.8 GB.
+# 2 CPUs / 10G: the nodes were memory-full; the largest leg peaked at 5.8 GB.
 #SBATCH --job-name=exa-compare-casadi
 #SBATCH --output=exa-compare-casadi-%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2
-#SBATCH -C "node4110|node4111|node4115"
+#SBATCH -C "node4405|node4406|node4409|node4410"
 #SBATCH --mem=10G
 #SBATCH --time=08:00:00
-#SBATCH --partition=ou_cheme
+#SBATCH --partition=mit_preemptable
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
