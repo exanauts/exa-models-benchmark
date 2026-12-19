@@ -182,8 +182,9 @@ function build(problem, outname; show_sizes = nothing,
             for k in keys_present
                 any(n -> val(k, n, cb) !== missing, sizes) || continue
                 lbl = something(get(Dict(ORDER), k, nothing), k)
-                # Star -> footnote: CasADi returns compressed Jacobian/Hessian.
-                startswith(k, "casadi") && cb in (:tjac, :thess) && (lbl *= "\\textsuperscript{*}")
+                # Star -> footnote: CasADi MX returns compressed Jacobian/Hessian.
+                # The map rows emit one entry per term, as ExaModels does.
+                startswith(k, "casadi-mx") && cb in (:tjac, :thess) && (lbl *= "\\textsuperscript{*}")
                 hw = get(plat, k, "--")
                 print(io, "  ", first_row ? cb_label : "", " & ", lbl, " & ", isempty(hw) ? "--" : hw)
                 first_row = false
@@ -243,7 +244,7 @@ function build(problem, outname; show_sizes = nothing,
         end
         println(io, "  \\bottomrule")
         println(io, "\\end{tabular*}")
-        println(io, "\\par\\smallskip\\noindent{\\scriptsize \\textsuperscript{*}\\,CasADi returns the Jacobian and Hessian fully compressed; the other frameworks report uncompressed entries, whose compression a solver performs downstream, so the gap shown narrows if that step is included.}")
+        println(io, "\\par\\smallskip\\noindent{\\scriptsize \\textsuperscript{*}\\,CasADi (MX) returns the Jacobian and Hessian fully compressed; the other frameworks report uncompressed entries, whose compression a solver performs downstream, so the gap shown narrows if that step is included.}")
     end
     @info "section 8.4 comparison table written to build/tables/$outname " *
           "($(length(keys_present)) frameworks x $(length(sizes)) columns)"
@@ -251,7 +252,13 @@ function build(problem, outname; show_sizes = nothing,
     # ---- facts macros -------------------------------------------------------
     # Macros for the values the prose quotes: largest size, plus the shown ladder.
     fwtag = Dict("examodels/cpu" => "CpuExa", "jax/cpu" => "CpuJax",
-                 "torch/cpu" => "CpuTorch", "casadi-mx/cpu" => "CpuCasadi",
+                 "torch/cpu" => "CpuTorch",
+                 # CpuCasadi keeps its old meaning: the MX row, which at the
+                 # largest size ran interpreted.
+                 "casadi-mx-interp/cpu" => "CpuCasadi",
+                 "casadi-mx-compiled/cpu" => "CpuCasadiMxComp",
+                 "casadi-map-interp/cpu" => "CpuCasadiMapInterp",
+                 "casadi-map-compiled/cpu" => "CpuCasadiMapComp",
                  "examodels/cuda" => "GpuExa", "jax/cuda" => "GpuJax",
                  "torch/cuda" => "GpuTorch")
     cbtag = Dict(:tobj => "Obj", :tcons => "Cons", :tgrad => "Grad",
