@@ -7,13 +7,14 @@
 # Sungho chose to run now on one core with co-tenancy logged rather than wait.
 # Every leg is pinned to the first allocated CPU (TASKSET), as in compare-ad.
 # Results stay in data/results/; review them before `make save`.
+# 2 CPUs / 10G: the C4 nodes were memory-full; the largest leg peaked at 5.8 GB.
 #SBATCH --job-name=exa-compare-casadi
 #SBATCH --output=exa-compare-casadi-%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=2
 #SBATCH -C "node4110|node4111|node4115"
-#SBATCH --mem=64G
+#SBATCH --mem=10G
 #SBATCH --time=08:00:00
 #SBATCH --partition=ou_cheme
 
@@ -43,7 +44,13 @@ for _mi in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/lmod/lmod
 done
 set -u
 module load gcc/14.3.0 miniforge/25.11.0-0 2>/dev/null || echo "note: module load failed" >&2
-make compare-setup
+# Compute nodes here cannot reach PyPI (pip hung 1h45m on 2026-12-18), and
+# these legs need only numpy + casadi. Build the venv on the login node first,
+# from the lock pins:  python3.12 -m venv data/compare-venv &&
+#   data/compare-venv/bin/pip install $(grep -iE '^(numpy|casadi)==' compare/requirements.lock)
+# and fetch the cases there too:  make pglib
+data/compare-venv/bin/python -c "import casadi, numpy; print('casadi', casadi.__version__, 'numpy', numpy.__version__)"
+[ -d data/pglib-opf ] || { echo "run make pglib on the login node first" >&2; exit 1; }
 (cd data && "${JULIA:-julia}" --project=.. ../compare/record_hw.jl CPU)
 cotenancy lv || true
 make compare-ad-casadi
